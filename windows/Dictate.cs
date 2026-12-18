@@ -60,6 +60,11 @@ class Dictate : ApplicationContext
     bool copilot, shiftSwallowed;
     HashSet<int> copilotUps = new HashSet<int>();
     System.Windows.Forms.Timer repeatWatch;
+    // What the physical Win keys are doing, as the hook saw them (index 0 = LWin, 1 = RWin), and the
+    // last real key pressed. The stuck-Win watchdog compares this with what Windows believes.
+    readonly bool[] winPhysDown = new bool[2];
+    readonly int[] winEventTick = new int[2];
+    int lastDownVk = -1;
 
     void WatchRepeats()
     {
@@ -72,6 +77,44 @@ class Dictate : ApplicationContext
     static bool IsWin(int vk)
     {
         return vk == (int)Keys.LWin || vk == (int)Keys.RWin;
+    }
+
+    static int WinIndex(int vk)
+    {
+        return vk == 0x5C ? 1 : 0;
+    }
+
+    // Swallowing a Win key-up is only safe if Windows never saw the matching key-down. If the down leaked
+    // through (the hook ran past LowLevelHooksTimeout, or was briefly removed), swallowing the up leaves
+    // Windows believing Win is held, and every key turns into a Win shortcut. Inside a low-level hook,
+    // GetAsyncKeyState still shows the state from before this event, i.e. whether Windows saw the down.
+    IntPtr SwallowWinUp(int vk, int nCode, IntPtr wParam, IntPtr lParam)
+    {
+        if (!Down(vk)) return (IntPtr)1;
+        Log(((Keys)vk) + " press reached Windows; letting its release through");
+        return CallNextHookEx(hook, nCode, wParam, lParam);
+    }
+
+    // Last line of defence against a stuck Win key: Windows thinks Win is down although the real key is up
+    // (a swallowed release), or the keyboard stopped repeating Win with no other key pressed since (a
+    // wireless dongle that dropped the key-up). Either way, send Windows the missing release.
+    void WatchStuckWin()
+    {
+        int now = Environment.TickCount;
+        foreach (int vk in new[] { 0x5B, 0x5C })
+        {
+            int i = WinIndex(vk);
+            if (held == vk || !Down(vk)) continue;
+            bool releasedButDown = !winPhysDown[i] && now - winEventTick[i] > 500;
+            bool repeatsStopped = winPhysDown[i] && lastDownVk == vk && now - winEventTick[i] > 1500;
+            if (!releasedButDown && !repeatsStopped) continue;
+            Log(string.Format("Windows still has {0} down ({1}); sending the release",
+                (Keys)vk, releasedButDown ? "key was released" : "repeats stopped"));
+            keybd_event((byte)vk, (byte)vk, 1 | 2, UIntPtr.Zero);
+            winPhysDown[i] = false;
+            winEventTick[i] = now;
+            if (winPassthrough == vk) winPassthrough = -1;
+        }
     }
 
     // Logging is queued: a file write inside the keyboard hook can stall past LowLevelHooksTimeout, and
@@ -130,7 +173,10 @@ class Dictate : ApplicationContext
             repeatWatch = new System.Windows.Forms.Timer { Interval = 40 };
             repeatWatch.Tick += delegate { WatchRepeats(); };
             repeatWatch.Start();
-            hook = SetWindowsHookEx(WH_KEYBOARD_LL, hookProc, GetModuleHandle(null), 0);
+            var stuckWinWatch = new System.Windows.Forms.Timer { Interval = 250 };
+            stuckWinWatch.Tick += delegate { WatchStuckWin(); };
+            stuckWinWatch.Start();
+            hook =SetWindowsHookEx(WH_KEYBOARD_LL, hookProc, GetModuleHandle(null), 0);
             // Windows silently removes a low-level hook whose callback once runs past LowLevelHooksTimeout
             // (sleep/resume, heavy load). Input the hook never saw means it is gone: install it again.
             var hookWatch = new System.Windows.Forms.Timer { Interval = 5000 };
@@ -183,6 +229,12 @@ class Dictate : ApplicationContext
                     (Keys)vk, down ? "down" : up ? "up" : "msg" + msg, vk, k.scanCode, k.flags, held, winPassthrough, busy));
             if ((k.flags & LLKHF_INJECTED) == 0)
             {
+                if (down) lastDownVk = vk;
+                if (IsWin(vk) && (down || up))
+                {
+                    winPhysDown[WinIndex(vk)] = down;
+                    winEventTick[WinIndex(vk)] = Environment.TickCount;
+                }
                 // A Win hotkey is hidden from Windows while held (otherwise releasing it opens Start/Search,
                 // and Windows 11 ignores the usual mask-key trick). It is replayed when it turns out to be
                 // a shortcut (Win+E) or a quick tap.
@@ -194,7 +246,7 @@ class Dictate : ApplicationContext
                 if (vk == lateUp && held < 0 && !copilot)
                 {
                     lateUp = -1;
-                    if (up) return IsWin(vk) ? (IntPtr)1 : CallNextHookEx(hook, nCode, wParam, lParam);
+                    if (up) return IsWin(vk) ? SwallowWinUp(vk, nCode, wParam, lParam) : CallNextHookEx(hook, nCode, wParam, lParam);
                 }
                 // The Copilot key arrives as LWin, (LShift), F23, and the keyboard repeats all three while
                 // held. LWin starts a dictation hold; an F23 right after it turns the hold into the F23 action.
@@ -207,7 +259,7 @@ class Dictate : ApplicationContext
                         if (held >= 0) Release();
                         copilotUps.Remove(vk);
                         if (copilotUps.Count == 0) copilot = false;
-                        return (IntPtr)1;
+                        return IsWin(vk) ? SwallowWinUp(vk, nCode, wParam, lParam) : (IntPtr)1;
                     }
                     copilot = false;
                     if (held >= 0 && down) { Cancel(); return CallNextHookEx(hook, nCode, wParam, lParam); }
@@ -253,6 +305,7 @@ class Dictate : ApplicationContext
                     Release();
                     if (IsWin(vk))
                     {
+                        if (Down(vk)) return SwallowWinUp(vk, nCode, wParam, lParam);
                         if (tap)
                         {
                             keybd_event((byte)vk, 0x5B, 1, UIntPtr.Zero);
