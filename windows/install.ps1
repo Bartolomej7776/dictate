@@ -9,7 +9,7 @@ New-Item -ItemType Directory -Force $bin, $cfgDir | Out-Null
 Get-Process dictate -ErrorAction SilentlyContinue | Stop-Process -Force
 $csc = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) "csc.exe"
 & $csc /nologo /target:winexe /optimize "/out:$bin\dictate.exe" `
-  /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll "$here\Dictate.cs"
+  /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll "$here\Dictate.cs" "$here\Mic.cs"
 if ($LASTEXITCODE -ne 0) { throw "compile failed" }
 
 $cfg = Join-Path $cfgDir "config.json"
