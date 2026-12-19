@@ -24,7 +24,6 @@ class Dictate : ApplicationContext
     [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUTINFO info);
     [DllImport("kernel32.dll")] static extern IntPtr GetModuleHandle(string name);
     [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
-    [DllImport("winmm.dll", CharSet = CharSet.Unicode)] static extern int mciSendString(string cmd, StringBuilder ret, int len, IntPtr cb);
 
     [StructLayout(LayoutKind.Sequential)]
     struct KBDLLHOOKSTRUCT { public uint vkCode, scanCode, flags, time; public UIntPtr extra; }
@@ -32,7 +31,6 @@ class Dictate : ApplicationContext
     struct LASTINPUTINFO { public uint cbSize, dwTime; }
 
     static readonly string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "dictate");
-    static readonly string WavPath = Path.Combine(Path.GetTempPath(), "dictate.wav");
 
     readonly HookProc hookProc;
     IntPtr hook;
@@ -43,6 +41,7 @@ class Dictate : ApplicationContext
     readonly string server;
     readonly Dictionary<int, Dictionary<string, object>> hotkeys = new Dictionary<int, Dictionary<string, object>>();
     readonly double minHold, tail, releaseGap;
+    readonly Mic mic;
     readonly bool beep, restoreClipboard;
     readonly string hermesUrl, hermesSecret, hermesSource;
 
@@ -153,6 +152,8 @@ class Dictate : ApplicationContext
         // Auto-repeat runs every ~33 ms, but a busy PC or a wireless dongle can stall it for a few hundred
         // ms while the key is still held. 150 ms cut recordings short mid-sentence; 0.6 s does not.
         releaseGap = Num(cfg, "release_gap", 0.6);
+        // The microphone stays open, and each recording starts with the last pre_roll seconds of audio.
+        mic = new Mic(Num(cfg, "pre_roll", 0.5), Log);
         beep = !cfg.ContainsKey("beep") || (bool)cfg["beep"];
         restoreClipboard = !cfg.ContainsKey("restore_clipboard") || (bool)cfg["restore_clipboard"];
         if (cfg.ContainsKey("hermes"))
@@ -330,14 +331,8 @@ class Dictate : ApplicationContext
         return CallNextHookEx(hook, nCode, wParam, lParam);
     }
 
-    static void Mci(string cmd)
-    {
-        int rc = mciSendString(cmd, null, 0, IntPtr.Zero);
-        if (rc != 0) throw new Exception("mci '" + cmd + "' failed: " + rc);
-    }
-
-    // The keyboard hook must return fast (Windows drops slow hooks), so all MCI work is posted to the
-    // message queue; posting also keeps start/cancel/release in order.
+    // The keyboard hook must return fast (Windows drops slow hooks), so timers and beeps are posted to
+    // the UI thread's message queue; posting also keeps start/cancel/release in order.
     void Post(MethodInvoker fn)
     {
         ui.BeginInvoke(fn);
@@ -354,18 +349,13 @@ class Dictate : ApplicationContext
         shiftSwallowed = false;
         int myGen = ++gen;
         Log("press " + (Keys)vk);
+        if (!mic.Live) { Log("microphone not delivering audio"); held = -1; Beep(220, 150); return; }
+        // Copying the pre-roll is a few KB: cheap enough for the hook thread, and it starts the
+        // recording at the press itself rather than when the UI thread gets to it.
+        mic.StartCapture();
+        recording = true;
         Post(delegate
         {
-            try
-            {
-                mciSendString("close dictrec", null, 0, IntPtr.Zero);
-                Mci("open new type waveaudio alias dictrec");
-                Mci("set dictrec time format ms bitspersample 16 channels 1 samplespersec 16000 bytespersec 32000 alignment 2");
-                Mci("record dictrec");
-                recording = true;
-                Log("recording");
-            }
-            catch (Exception ex) { Log(ex.Message); held = -1; Beep(220, 150); return; }
             // Beep only once the hold is long enough to count, so Win+E style shortcuts stay silent.
             var t = new System.Windows.Forms.Timer { Interval = (int)(minHold * 1000) };
             t.Tick += delegate
@@ -382,10 +372,8 @@ class Dictate : ApplicationContext
     {
         Log("cancel");
         held = -1;
-        Post(delegate
-        {
-            if (recording) { recording = false; mciSendString("close dictrec", null, 0, IntPtr.Zero); }
-        });
+        recording = false;
+        mic.StopCapture();
     }
 
     void Release()
@@ -404,16 +392,9 @@ class Dictate : ApplicationContext
             {
                 t.Dispose();
                 recording = false;
-                try
-                {
-                    Mci("stop dictrec");
-                    Mci("save dictrec \"" + WavPath + "\"");
-                }
-                catch (Exception ex) { Log(ex.Message); Beep(220, 150); busy = 0; return; }
-                finally { mciSendString("close dictrec", null, 0, IntPtr.Zero); }
+                var wav = Mic.Wav(mic.StopCapture());
                 Log("saved");
                 Beep(660, 70);
-                var wav = File.ReadAllBytes(WavPath);
                 ThreadPool.QueueUserWorkItem(delegate { Finish(wav, opts); });
             };
             t.Start();
@@ -426,7 +407,7 @@ class Dictate : ApplicationContext
         {
             var sw = Stopwatch.StartNew();
             var text = Transcribe(wav, opts).Trim();
-            Log(string.Format("{0:F1}s audio -> {1:F2}s: {2}", (wav.Length - 44) / 32000.0, sw.Elapsed.TotalSeconds, text));
+            Log(string.Format("{0:F1}s audio -> {1:F2}s: {2}", (wav.Length - 44) / (Mic.Rate * 2.0), sw.Elapsed.TotalSeconds, text));
             if (text.Length == 0) return;
             if (opts.ContainsKey("action") && (string)opts["action"] == "hermes")
             {
