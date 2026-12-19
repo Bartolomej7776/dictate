@@ -54,7 +54,7 @@ powershell -ExecutionPolicy Bypass -File install.ps1 -Server http://your-server:
 Notes from real use:
 
 - **Win as a key:** Windows 11 opens Start on a lone Win release, so the client hides Win from Windows while held. Taps and Win+key shortcuts still work.
-- **Keyboards that withhold key-ups:** some wireless keyboards delay the key-up until the next key press. A stalled auto-repeat stream is treated as the release.
+- **Keyboards that withhold key-ups:** some wireless keyboards delay the key-up until the next key press. Auto-repeat that stalls for `release_gap` seconds (default 0.6) is treated as the release. A shorter gap cut recordings mid-sentence while the key was still held.
 - **Dropped hooks:** Windows silently removes slow keyboard hooks. The client notices input it missed and reinstalls its hook.
 - **Stuck Win key:** if a Win press reaches Windows anyway (a slow or dropped hook), the client lets its release through instead of hiding it. A watchdog also sends Windows the release whenever it still thinks Win is held after the real key went up, or after a wireless keyboard stops repeating Win without sending the key-up.
 

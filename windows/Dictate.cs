@@ -42,7 +42,7 @@ class Dictate : ApplicationContext
     readonly Control ui = new Control();
     readonly string server;
     readonly Dictionary<int, Dictionary<string, object>> hotkeys = new Dictionary<int, Dictionary<string, object>>();
-    readonly double minHold, tail;
+    readonly double minHold, tail, releaseGap;
     readonly bool beep, restoreClipboard;
     readonly string hermesUrl, hermesSecret, hermesSource;
 
@@ -68,8 +68,10 @@ class Dictate : ApplicationContext
 
     void WatchRepeats()
     {
-        if (held < 0 || !repeating || (DateTime.Now - lastRepeat).TotalMilliseconds < 150) return;
-        Log("auto-repeat stopped; treating as release");
+        if (held < 0 || !repeating) return;
+        double gap = (DateTime.Now - lastRepeat).TotalMilliseconds;
+        if (gap < releaseGap * 1000) return;
+        Log(string.Format("auto-repeat stopped for {0:F0} ms; treating as release", gap));
         lateUp = held;
         Release();
     }
@@ -148,6 +150,9 @@ class Dictate : ApplicationContext
             hotkeys[(int)(Keys)Enum.Parse(typeof(Keys), kv.Key)] = (Dictionary<string, object>)kv.Value;
         minHold = Num(cfg, "min_hold", 0.3);
         tail = Num(cfg, "tail", 0.4);
+        // Auto-repeat runs every ~33 ms, but a busy PC or a wireless dongle can stall it for a few hundred
+        // ms while the key is still held. 150 ms cut recordings short mid-sentence; 0.6 s does not.
+        releaseGap = Num(cfg, "release_gap", 0.6);
         beep = !cfg.ContainsKey("beep") || (bool)cfg["beep"];
         restoreClipboard = !cfg.ContainsKey("restore_clipboard") || (bool)cfg["restore_clipboard"];
         if (cfg.ContainsKey("hermes"))
@@ -243,6 +248,9 @@ class Dictate : ApplicationContext
                     if (up && vk == winPassthrough) winPassthrough = -1;
                     return CallNextHookEx(hook, nCode, wParam, lParam);
                 }
+                // Repeats of a key whose release was guessed from stalled repeats: it is still held, so keep
+                // hiding it rather than passing a lone Win press to Windows.
+                if (vk == lateUp && held < 0 && !copilot && down) return IsWin(vk) || (vk >= 0x7C && vk <= 0x87) ? (IntPtr)1 : CallNextHookEx(hook, nCode, wParam, lParam);
                 if (vk == lateUp && held < 0 && !copilot)
                 {
                     lateUp = -1;
